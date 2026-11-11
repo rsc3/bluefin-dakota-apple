@@ -1,0 +1,12 @@
+[Unit]
+Description=Load Broadcom wl, FaceTimeHD, and Apple SDXC power modules
+After=systemd-sysext.service local-fs.target
+Wants=systemd-sysext.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'modprobe -r b43 b43legacy brcmsmac ssb bcma 2>/dev/null || true; [ -e /sys/bus/pci/drivers/bcma-pci-bridge/0000:03:00.0 ] && echo 0000:03:00.0 > /sys/bus/pci/drivers/bcma-pci-bridge/unbind || true; modprobe wl || true; modprobe videobuf2-dma-sg videobuf2-v4l2 2>/dev/null || true; modprobe facetimehd || true; modprobe apple_sdxc || true'
+
+[Install]
+WantedBy=multi-user.target
