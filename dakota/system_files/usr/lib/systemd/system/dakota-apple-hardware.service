@@ -1,0 +1,12 @@
+[Unit]
+Description=Ensure Apple MacBook Broadcom wl, FaceTimeHD, and SDXC kernel modules bind
+After=systemd-udevd.service local-fs.target
+Before=NetworkManager.service wpa_supplicant.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/dakota-apple-load.sh
+
+[Install]
+WantedBy=multi-user.target

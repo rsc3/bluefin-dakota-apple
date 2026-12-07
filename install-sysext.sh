@@ -42,17 +42,19 @@ if [[ ! -d "${STATE_DIR}/broadcom-sta-6.30.223.271" ]]; then
     tar -xJf broadcom-sta_6.30.223.271.orig.tar.xz
     tar -xJf broadcom-sta_6.30.223.271-23ubuntu1.2.debian.tar.xz
     cd "${STATE_DIR}/broadcom-sta-6.30.223.271"
-    for p in ../debian/patches/*.patch; do
-        patch -p1 < "$p"
-    done
+    while IFS= read -r p; do
+        [[ -z "$p" || "$p" == \#* ]] && continue
+        patch -p1 < "../debian/patches/$p"
+    done < ../debian/patches/series
     patch -p1 -d amd64 < "${STATE_DIR}/patches/44-broadcom-wl-fix-linux-6.18-7.2.patch"
+    cp -f amd64/lib/wlc_hybrid.o_shipped amd64/lib/wlc_hybrid.o_amd64
 fi
 
 echo "[2/5] Building and staging modules for current and staged kernels..."
 WL_DIR="${STATE_DIR}" "${STATE_DIR}/rebuild-modules.sh"
 
 echo "[3/5] Installing /etc/modprobe.d, udev rules, and kargs overrides..."
-mkdir -p /etc/modprobe.d /etc/udev/rules.d /etc/bootc/kargs.d /etc/systemd/system
+mkdir -p /etc/modprobe.d /etc/udev/rules.d /etc/bootc/kargs.d /etc/systemd/system /etc/systemd/system/uupd.service.d
 install -m 0644 "${REPO_DIR}/custom/modprobe.d/broadcom-wl-blacklist.conf" /etc/modprobe.d/broadcom-wl-blacklist.conf
 install -m 0644 "${REPO_DIR}/custom/udev/90-apple-sdxc.rules" /etc/udev/rules.d/90-apple-sdxc.rules
 udevadm control --reload-rules 2>/dev/null || true
@@ -82,27 +84,38 @@ EOF
 
 cat << EOF > /etc/systemd/system/apple-broadcom-stage-update.service
 [Unit]
-Description=Pre-build Broadcom wl, FaceTimeHD, and Apple SDXC modules for staged ostree/bootc kernel updates
-After=local-fs.target boot.mount
+Description=Pre-build Broadcom wl, FaceTimeHD, and Apple SDXC modules for staged composefs/ostree kernel updates
+After=local-fs.target network-online.target
 
 [Service]
 Type=oneshot
-TimeoutStartSec=600
+TimeoutStartSec=900
 Environment=WL_DIR=${STATE_DIR}
 ExecStart=${STATE_DIR}/rebuild-modules.sh
 EOF
 
 cat << 'EOF' > /etc/systemd/system/apple-broadcom-stage-update.path
 [Unit]
-Description=Watch ostree deployments and BLS entries for kernel updates
+Description=Watch bootc composefs/ostree deployments and BLS entries for kernel updates
 
 [Path]
+PathChanged=/run/composefs
+PathChanged=/run/composefs/staged-deployment
+PathChanged=/sysroot/composefs/images
+PathChanged=/sysroot/state/deploy
 PathChanged=/sysroot/ostree/deploy
+PathChanged=/boot/loader/entries.staged
 PathChanged=/boot/loader/entries
 Unit=apple-broadcom-stage-update.service
 
 [Install]
 WantedBy=multi-user.target
+EOF
+
+cat << EOF > /etc/systemd/system/uupd.service.d/apple-broadcom.conf
+[Service]
+Environment=WL_DIR=${STATE_DIR}
+ExecStopPost=-${STATE_DIR}/rebuild-modules.sh
 EOF
 
 systemctl daemon-reload

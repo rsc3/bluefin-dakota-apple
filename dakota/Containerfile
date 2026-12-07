@@ -1,0 +1,185 @@
+# Bluefin Dakota (GNOME OS / BuildStream x86-64-v3) custom bootc image for
+# 2013-2015 Intel Apple MacBooks (MacBookAir7,1 / 7,2, MacBookPro11,x / 12,1)
+#
+# Bundles pre-compiled out-of-tree kernel modules matched to Dakota's exact kernel:
+#   - wl.ko          (Broadcom STA 6.30.223.271 802.11ac Wi-Fi: 14e4:43a0 / 43b1 / 4360)
+#   - facetimehd.ko  (Apple PCIe 720p FaceTime HD camera 14e4:1570 + extracted firmware)
+#   - apple_sdxc.ko  (Apple internal USB 3.0 SDXC reader 05ac:8406 S3 suspend/resume power)
+#
+# Build from the repository root:
+#   podman build -t ghcr.io/rsc3/bluefin-dakota-apple:stable -f dakota/Containerfile .
+
+ARG BASE_IMAGE=ghcr.io/projectbluefin/dakota:stable
+
+# ---------------------------------------------------------------------------
+# Stage 1: Extract exact kernel version & .config from the Dakota base image
+# ---------------------------------------------------------------------------
+FROM ${BASE_IMAGE} AS kmeta
+
+RUN set -euo pipefail && \
+    mkdir -p /kmeta && \
+    KCFG="$(ls -1 /usr/lib/modules/*/config | head -n 1)" && \
+    test -f "${KCFG}" && \
+    KVER="$(basename "$(dirname "${KCFG}")")" && \
+    echo "${KVER}" > /kmeta/kver && \
+    cp -f "${KCFG}" /kmeta/config
+
+# ---------------------------------------------------------------------------
+# Stage 2: Fetch & patch module sources, firmware, and exact kernel headers
+# ---------------------------------------------------------------------------
+FROM registry.fedoraproject.org/fedora:latest AS prep
+
+ARG BROADCOM_STA_ORIG_URL=https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/broadcom-sta/6.30.223.271-23ubuntu1.2/broadcom-sta_6.30.223.271.orig.tar.xz
+ARG BROADCOM_STA_DEBIAN_URL=https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/broadcom-sta/6.30.223.271-23ubuntu1.2/broadcom-sta_6.30.223.271-23ubuntu1.2.debian.tar.xz
+ARG FACETIMEHD_REPO=https://github.com/patjak/facetimehd.git
+ARG FACETIMEHD_FW_REPO=https://github.com/patjak/facetimehd-firmware.git
+
+RUN dnf install -y \
+        bison \
+        bzip2 \
+        coreutils \
+        cpio \
+        curl \
+        findutils \
+        flex \
+        gawk \
+        git \
+        gzip \
+        make \
+        patch \
+        tar \
+        which \
+        xz && \
+    dnf clean all
+
+COPY --from=kmeta /kmeta /kmeta
+COPY patches/44-broadcom-wl-fix-linux-6.18-7.2.patch /tmp/44-broadcom-wl-fix-linux-6.18-7.2.patch
+COPY src/apple-sdxc /prep/src/apple-sdxc
+
+RUN set -euo pipefail && \
+    KVER="$(cat /kmeta/kver)" && \
+    MAJ="$(echo "${KVER}" | cut -d. -f1)" && \
+    MIN="$(echo "${KVER}" | cut -d. -f2)" && \
+    REST="$(echo "${KVER}" | cut -s -d. -f3-)" && \
+    SUB="$(echo "${REST}" | sed 's/[^0-9].*//')" && \
+    [[ -n "${SUB}" ]] || SUB="0" && \
+    EXTRA="$(echo "${REST}" | sed 's/^[0-9]*//')" && \
+    if [[ "${SUB}" == "0" ]]; then \
+        KBASE="${MAJ}.${MIN}"; \
+    else \
+        KBASE="${MAJ}.${MIN}.${SUB}"; \
+    fi && \
+    KTAR_URL="https://cdn.kernel.org/pub/linux/kernel/v${MAJ}.x/linux-${KBASE}.tar.xz" && \
+    echo "=== Fetching exact Linux ${KBASE} source for Dakota kernel ${KVER} ===" && \
+    mkdir -p /prep/ksrc && \
+    curl -fsSL "${KTAR_URL}" | tar -xJ --strip-components=1 -C /prep/ksrc && \
+    sed -i \
+        -e "s/^VERSION = .*/VERSION = ${MAJ}/" \
+        -e "s/^PATCHLEVEL = .*/PATCHLEVEL = ${MIN}/" \
+        -e "s/^SUBLEVEL = .*/SUBLEVEL = ${SUB}/" \
+        -e "s/^EXTRAVERSION =.*/EXTRAVERSION = ${EXTRA}/" \
+        /prep/ksrc/Makefile && \
+    cp -f /kmeta/config /prep/ksrc/.config && \
+    # Pre-generate flex/bison C sources so Dakota's native GCC 16 stage needs neither flex nor bison
+    bison -o /prep/ksrc/scripts/kconfig/parser.tab.c --defines=/prep/ksrc/scripts/kconfig/parser.tab.h -t -l /prep/ksrc/scripts/kconfig/parser.y && \
+    flex -o /prep/ksrc/scripts/kconfig/lexer.lex.c -L /prep/ksrc/scripts/kconfig/lexer.l && \
+    bison -o /prep/ksrc/scripts/genksyms/parse.tab.c --defines=/prep/ksrc/scripts/genksyms/parse.tab.h -t -l /prep/ksrc/scripts/genksyms/parse.y && \
+    flex -o /prep/ksrc/scripts/genksyms/lex.lex.c -L /prep/ksrc/scripts/genksyms/lex.l && \
+    bison -o /prep/ksrc/scripts/dtc/dtc-parser.tab.c --defines=/prep/ksrc/scripts/dtc/dtc-parser.tab.h -t -l /prep/ksrc/scripts/dtc/dtc-parser.y && \
+    flex -o /prep/ksrc/scripts/dtc/dtc-lexer.lex.c -L /prep/ksrc/scripts/dtc/dtc-lexer.l && \
+    # Stub unused sign-file host utility (CONFIG_MODULE_SIG_ALL is unset) while keeping CONFIG_MODULE_SIG=y in .config
+    printf 'int main(void) { return 0; }\n' > /prep/ksrc/scripts/sign-file.c && \
+    sed -i \
+        -e 's/^HOSTCFLAGS_sign-file.o.*/HOSTCFLAGS_sign-file.o =/' \
+        -e 's/^HOSTLDLIBS_sign-file.*/HOSTLDLIBS_sign-file =/' \
+        /prep/ksrc/scripts/Makefile
+
+RUN set -euo pipefail && \
+    echo "=== Fetching & patching Broadcom STA 6.30.223.271 ===" && \
+    mkdir -p /tmp/wl-dl /prep/src && \
+    cd /tmp/wl-dl && \
+    curl -fsSLO "${BROADCOM_STA_ORIG_URL}" && \
+    curl -fsSLO "${BROADCOM_STA_DEBIAN_URL}" && \
+    tar -xJf broadcom-sta_6.30.223.271.orig.tar.xz && \
+    tar -xJf broadcom-sta_6.30.223.271-23ubuntu1.2.debian.tar.xz && \
+    cd /tmp/wl-dl/broadcom-sta-6.30.223.271 && \
+    while IFS= read -r p; do \
+        [[ -z "$p" || "$p" == \#* ]] && continue; \
+        patch -p1 < "../debian/patches/$p"; \
+    done < ../debian/patches/series && \
+    patch -p1 -d amd64 < /tmp/44-broadcom-wl-fix-linux-6.18-7.2.patch && \
+    cp -f amd64/lib/wlc_hybrid.o_shipped amd64/lib/wlc_hybrid.o_amd64 && \
+    mv /tmp/wl-dl/broadcom-sta-6.30.223.271 /prep/src/broadcom-sta && \
+    echo "=== Cloning FaceTimeHD PCIe driver & extracting camera firmware ===" && \
+    git clone --depth=1 "${FACETIMEHD_REPO}" /prep/src/facetimehd && \
+    git clone --depth=1 "${FACETIMEHD_FW_REPO}" /tmp/facetimehd-fw && \
+    make -C /tmp/facetimehd-fw && \
+    mkdir -p /prep/firmware/facetimehd && \
+    cp -f /tmp/facetimehd-fw/firmware.bin /prep/firmware/facetimehd/ && \
+    find /tmp/facetimehd-fw -maxdepth 1 -name '*_01XX.dat' -exec cp -f {} /prep/firmware/facetimehd/ \; && \
+    test -f /prep/firmware/facetimehd/firmware.bin
+
+# ---------------------------------------------------------------------------
+# Stage 3: Compile modules inside Dakota using Dakota's exact GCC & plugins
+# ---------------------------------------------------------------------------
+FROM ${BASE_IMAGE} AS kmod-builder
+
+COPY bin/ /tmp/shim-bin/
+COPY --from=kmeta /kmeta /kmeta
+COPY --from=prep /prep/ksrc /tmp/ksrc
+COPY --from=prep /prep/src /tmp/src
+
+RUN set -euo pipefail && \
+    chmod 0755 /tmp/shim-bin/* && \
+    export PATH="/tmp/shim-bin:${PATH}" && \
+    KVER="$(cat /kmeta/kver)" && \
+    echo "=== Preparing kernel build tree in Dakota (${KVER}, $(gcc --version | head -n 1)) ===" && \
+    make -C /tmp/ksrc LEX=true YACC=true olddefconfig modules_prepare && \
+    echo "=== Building apple_sdxc.ko ===" && \
+    KBUILD_MODPOST_WARN=1 make -j"$(nproc)" -C /tmp/ksrc M=/tmp/src/apple-sdxc modules && \
+    echo "=== Building facetimehd.ko ===" && \
+    KBUILD_MODPOST_WARN=1 make -j"$(nproc)" -C /tmp/ksrc M=/tmp/src/facetimehd modules && \
+    echo "=== Building wl.ko ===" && \
+    KBUILD_MODPOST_WARN=1 make -j"$(nproc)" -C /tmp/ksrc M=/tmp/src/broadcom-sta/amd64 cmd_objtool= cmd_gen_objtooldep= modules && \
+    mkdir -p /out/modules && \
+    cp -f /tmp/src/broadcom-sta/amd64/wl.ko /out/modules/wl.ko && \
+    cp -f /tmp/src/facetimehd/facetimehd.ko /out/modules/facetimehd.ko && \
+    cp -f /tmp/src/apple-sdxc/apple_sdxc.ko /out/modules/apple_sdxc.ko && \
+    for mod in /out/modules/*.ko; do \
+        vm="$(modinfo -F vermagic "${mod}" | awk '{print $1}')"; \
+        echo "Verified $(basename "${mod}"): vermagic=${vm}"; \
+        test "${vm}" = "${KVER}"; \
+        readelf -S -W "${mod}" | grep -q "\.gnu\.linkonce\.this_module"; \
+    done
+
+# ---------------------------------------------------------------------------
+# Stage 4: Final bootable Bluefin Dakota image
+# ---------------------------------------------------------------------------
+FROM ${BASE_IMAGE}
+
+ARG BASE_DIGEST=""
+LABEL org.opencontainers.image.title="bluefin-dakota-apple" \
+      org.opencontainers.image.description="Bluefin Dakota with Apple MacBook Broadcom wl, FaceTimeHD, and SDXC hardware support" \
+      org.opencontainers.image.source="https://github.com/rsc3/bluefin-dakota-apple" \
+      io.projectbluefin.dakota.base-digest="${BASE_DIGEST}"
+
+COPY --from=kmeta /kmeta/kver /tmp/kver
+COPY --from=kmod-builder /out/modules/ /tmp/modules/
+COPY --from=prep /prep/firmware/facetimehd/ /usr/lib/firmware/facetimehd/
+COPY dakota/system_files/ /
+
+RUN set -euo pipefail && \
+    KVER="$(cat /tmp/kver)" && \
+    install -D -m 0644 /tmp/modules/wl.ko "/usr/lib/modules/${KVER}/extra/broadcom/wl.ko" && \
+    install -D -m 0644 /tmp/modules/facetimehd.ko "/usr/lib/modules/${KVER}/extra/facetimehd/facetimehd.ko" && \
+    install -D -m 0644 /tmp/modules/apple_sdxc.ko "/usr/lib/modules/${KVER}/extra/apple-sdxc/apple_sdxc.ko" && \
+    chmod 0755 /usr/libexec/dakota-apple-load.sh && \
+    depmod -a "${KVER}" && \
+    systemctl enable dakota-apple-hardware.service && \
+    echo "=== Verifying installed Dakota Apple kernel modules (${KVER}) ===" && \
+    modinfo -k "${KVER}" wl && \
+    modinfo -k "${KVER}" facetimehd && \
+    modinfo -k "${KVER}" apple_sdxc && \
+    test -f /usr/lib/firmware/facetimehd/firmware.bin && \
+    rm -rf /tmp/* /var/tmp/* && \
+    bootc container lint --no-truncate

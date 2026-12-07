@@ -1,15 +1,65 @@
+--- a/Makefile
++++ b/Makefile
+@@ -136,6 +136,7 @@
+ endif
+ 
+ obj-m              += wl.o
++OBJECT_FILES_NON_STANDARD := y
+ 
+ wl-objs            :=
+ wl-objs            += src/shared/linux_osl.o
+@@ -147,9 +148,7 @@
+ ccflags-y          += -I$(src)/src/wl/sys -I$(src)/src/wl/phy -I$(src)/src/wl/ppr/include
+ ccflags-y          += -I$(src)/src/shared/bcmwifi/include
+ #ccflags-y          += -DBCMDBG_ASSERT -DBCMDBG_ERR
+-ifeq "$(GE_49)" "1"
+-ccflags-y          += -Wno-date-time
+-endif
++ccflags-y          += -Wno-date-time -Wno-error
+ 
+ # Look for kernel architecture.
+ # Check for a config symbol that should always be defined, so we don't
+--- a/src/include/linux_osl.h
++++ b/src/include/linux_osl.h
+@@ -167,6 +167,9 @@
+ 	extern int osl_strlen(const char *s);
+ 	extern char* osl_strcpy(char *d, const char *s);
+ 	extern char* osl_strncpy(char *d, const char *s, uint n);
++	#ifndef strncpy
++	#define strncpy(d, s, n)	osl_strncpy((d), (s), (n))
++	#endif
+ 	extern char* osl_strchr(const char *s, int c);
+ 	extern char* osl_strrchr(const char *s, int c);
+ 	extern void *osl_memset(void *d, int c, size_t n);
+@@ -212,6 +215,9 @@
+ 	extern int osl_strlen(const char *s);
+ 	extern char* osl_strcpy(char *d, const char *s);
+ 	extern char* osl_strncpy(char *d, const char *s, uint n);
++	#ifndef strncpy
++	#define strncpy(d, s, n)	osl_strncpy((d), (s), (n))
++	#endif
+ 	extern char* osl_strchr(const char *s, int c);
+ 	extern char* osl_strrchr(const char *s, int c);
+ 
+--- a/src/shared/linux_osl.c
++++ b/src/shared/linux_osl.c
+@@ -860,7 +860,12 @@
+ char*
+ osl_strncpy(char *d, const char *s, uint n)
+ {
+-	return (strncpy(d, s, n));
++	uint i;
++	for (i = 0; i < n && s[i] != '\0'; i++)
++		d[i] = s[i];
++	for (; i < n; i++)
++		d[i] = '\0';
++	return d;
+ }
+ 
+ char*
 --- a/src/wl/sys/wl_cfg80211_hybrid.c
 +++ b/src/wl/sys/wl_cfg80211_hybrid.c
-@@ -67,12 +67,19 @@
- static s32 wl_cfg80211_scan(struct wiphy *wiphy, struct net_device *ndev,
-            struct cfg80211_scan_request *request);
- #endif
-+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
-+static s32 wl_cfg80211_set_wiphy_params(struct wiphy *wiphy, int radio_idx, u32 changed);
-+#else
- static s32 wl_cfg80211_set_wiphy_params(struct wiphy *wiphy, u32 changed);
-+#endif
- static s32 wl_cfg80211_join_ibss(struct wiphy *wiphy, struct net_device *dev,
+@@ -76,7 +76,10 @@
             struct cfg80211_ibss_params *params);
  static s32 wl_cfg80211_leave_ibss(struct wiphy *wiphy, struct net_device *dev);
  
@@ -21,47 +71,11 @@
  static s32 wl_cfg80211_get_station(struct wiphy *wiphy,
             struct net_device *dev, u8 *mac, struct station_info *sinfo);
  #else
-@@ -86,7 +93,10 @@
-            struct cfg80211_connect_params *sme);
- static s32 wl_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *dev, u16 reason_code);
- 
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 8, 0)
-+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
-+static s32 wl_cfg80211_set_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev, int radio_idx,
-+                                    enum nl80211_tx_power_setting type, s32 dbm);
-+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(3, 8, 0)
- static s32
- wl_cfg80211_set_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev,
-                          enum nl80211_tx_power_setting type, s32 mbm);
-@@ -98,20 +108,49 @@
-            enum tx_power_setting type, s32 mbm);
- #endif
- 
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 8, 0)
-+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
-+static s32 wl_cfg80211_get_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev, int radio_idx,
-+                                    u32 link_id, s32 *dbm);
-+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
-+static s32 wl_cfg80211_get_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev, u32 /*link_id*/, s32 *dbm);
-+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(3, 8, 0)
- static s32 wl_cfg80211_get_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev, s32 *dbm);
- #else
- static s32 wl_cfg80211_get_tx_power(struct wiphy *wiphy, s32 *dbm);
- #endif
- 
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 38)
-+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-+static s32 wl_cfg80211_config_default_key(struct wiphy *wiphy,
-+           struct net_device *dev, int link_id, u8 key_idx, bool unicast,
-+           bool multicast);
-+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 38)
- static s32 wl_cfg80211_config_default_key(struct wiphy *wiphy,
-            struct net_device *dev, u8 key_idx, bool unicast, bool multicast);
- #else
+@@ -127,7 +130,17 @@
  static s32 wl_cfg80211_config_default_key(struct wiphy *wiphy,
             struct net_device *dev, u8 key_idx);
  #endif
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 37)
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 +#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
 +static s32 wl_cfg80211_add_key(struct wiphy *wiphy, struct wireless_dev *wdev,
 +           int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr,
@@ -73,91 +87,24 @@
 +           void *cookie,
 +           void (*callback) (void *cookie, struct key_params *params));
 +#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-+static s32 wl_cfg80211_add_key(struct wiphy *wiphy, struct net_device *dev,
-+           int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr,
-+           struct key_params *params);
-+static s32 wl_cfg80211_del_key(struct wiphy *wiphy, struct net_device *dev,
-+           int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr);
-+static s32 wl_cfg80211_get_key(struct wiphy *wiphy, struct net_device *dev,
-+           int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr,
-+           void *cookie,
-+           void (*callback) (void *cookie, struct key_params *params));
-+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 37)
  static s32 wl_cfg80211_add_key(struct wiphy *wiphy, struct net_device *dev,
-            u8 key_idx, bool pairwise, const u8 *mac_addr, struct key_params *params);
- static s32 wl_cfg80211_del_key(struct wiphy *wiphy, struct net_device *dev,
-@@ -643,7 +682,11 @@
- 	return err;
- }
- 
-+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
-+static s32 wl_cfg80211_set_wiphy_params(struct wiphy *wiphy, int radio_idx, u32 changed)
-+#else
- static s32 wl_cfg80211_set_wiphy_params(struct wiphy *wiphy, u32 changed)
-+#endif
- {
- 	struct wl_cfg80211_priv *wl = wiphy_to_wl(wiphy);
- 	struct net_device *ndev = wl_to_ndev(wl);
-@@ -1079,7 +1122,10 @@
- 	return err;
- }
- 
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 8, 0)
-+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
-+static s32 wl_cfg80211_set_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev, int radio_idx,
-+                                    enum nl80211_tx_power_setting type, s32 mbm)
-+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(3, 8, 0)
- static s32
- wl_cfg80211_set_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev,
-                          enum nl80211_tx_power_setting type, s32 mbm)
-@@ -1140,7 +1186,12 @@
- 	return err;
- }
- 
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 8, 0)
-+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
-+static s32 wl_cfg80211_get_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev, int radio_idx,
-+                                    u32 link_id, s32 *dbm)
-+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
-+static s32 wl_cfg80211_get_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev, u32 /*link_id*/, s32 *dbm)
-+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(3, 8, 0)
- static s32 wl_cfg80211_get_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev, s32 *dbm)
- #else
- static s32 wl_cfg80211_get_tx_power(struct wiphy *wiphy, s32 *dbm)
-@@ -1163,7 +1214,12 @@
- 	return err;
- }
- 
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 38)
-+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-+static s32
-+wl_cfg80211_config_default_key(struct wiphy *wiphy,
-+	struct net_device *dev, int link_id, u8 key_idx, bool unicast,
-+	bool multicast)
-+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 38)
- static s32
- wl_cfg80211_config_default_key(struct wiphy *wiphy,
- 	struct net_device *dev, u8 key_idx, bool unicast, bool multicast)
-@@ -1188,7 +1244,17 @@
+            int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr,
+            struct key_params *params);
+@@ -1231,7 +1244,12 @@
  	return 0;
  }
  
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 37)
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 +#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
 +static s32
 +wl_cfg80211_add_key(struct wiphy *wiphy, struct wireless_dev *wdev,
 +                    int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr,
 +                    struct key_params *params)
 +#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-+static s32
-+wl_cfg80211_add_key(struct wiphy *wiphy, struct net_device *dev,
-+                    int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr,
-+                    struct key_params *params)
-+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 37)
  static s32
  wl_cfg80211_add_key(struct wiphy *wiphy, struct net_device *dev,
-                     u8 key_idx, bool pairwise, const u8 *mac_addr, struct key_params *params)
-@@ -1198,6 +1264,9 @@
+                     int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr,
+@@ -1246,6 +1264,9 @@
                      u8 key_idx, const u8 *mac_addr, struct key_params *params)
  #endif
  {
@@ -167,24 +114,20 @@
  	struct wl_cfg80211_priv *wl = ndev_to_wl(dev);
  	struct wl_wsec_key key;
  	s32 secval, secnew = 0;
-@@ -1309,7 +1378,15 @@
+@@ -1357,7 +1378,11 @@
  	return err;
  }
  
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 37)
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 +#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
 +static s32
 +wl_cfg80211_del_key(struct wiphy *wiphy, struct wireless_dev *wdev,
 +                    int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr)
 +#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-+static s32
-+wl_cfg80211_del_key(struct wiphy *wiphy, struct net_device *dev,
-+                    int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr)
-+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 37)
  static s32
  wl_cfg80211_del_key(struct wiphy *wiphy, struct net_device *dev,
-                     u8 key_idx, bool pairwise, const u8 *mac_addr)
-@@ -1319,6 +1396,9 @@
+                     int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr)
+@@ -1371,6 +1396,9 @@
                      u8 key_idx, const u8 *mac_addr)
  #endif
  {
@@ -194,11 +137,11 @@
  	struct wl_wsec_key key;
  	s32 err = 0;
  
-@@ -1352,7 +1432,19 @@
+@@ -1404,7 +1432,13 @@
  	return err;
  }
  
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 37)
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 +#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
 +static s32
 +wl_cfg80211_get_key(struct wiphy *wiphy, struct wireless_dev *wdev,
@@ -206,16 +149,10 @@
 +                    void *cookie,
 +                    void (*callback) (void *cookie, struct key_params * params))
 +#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-+static s32
-+wl_cfg80211_get_key(struct wiphy *wiphy, struct net_device *dev,
-+                    int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr,
-+                    void *cookie,
-+                    void (*callback) (void *cookie, struct key_params * params))
-+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 37)
  static s32
  wl_cfg80211_get_key(struct wiphy *wiphy, struct net_device *dev,
-                     u8 key_idx, bool pairwise, const u8 *mac_addr, void *cookie,
-@@ -1364,6 +1456,9 @@
+                     int link_id, u8 key_idx, bool pairwise, const u8 *mac_addr,
+@@ -1422,6 +1456,9 @@
                      void (*callback) (void *cookie, struct key_params * params))
  #endif
  {
@@ -225,7 +162,7 @@
  	struct key_params params;
  	struct wl_wsec_key key;
  	struct wl_cfg80211_priv *wl = wiphy_to_wl(wiphy);
-@@ -1419,7 +1514,11 @@
+@@ -1477,7 +1514,11 @@
  	return err;
  }
  
@@ -238,7 +175,7 @@
  static s32
  wl_cfg80211_get_station(struct wiphy *wiphy, struct net_device *dev,
                          u8 *mac, struct station_info *sinfo)
-@@ -1429,6 +1528,9 @@
+@@ -1487,6 +1528,9 @@
                          const u8 *mac, struct station_info *sinfo)
  #endif
  {
@@ -248,21 +185,3 @@
  	struct wl_cfg80211_priv *wl = wiphy_to_wl(wiphy);
  	scb_val_t scb_val;
  	int rssi;
-@@ -1555,7 +1657,7 @@
-                       struct cfg80211_pmksa *pmksa)
- {
- 	struct wl_cfg80211_priv *wl = wiphy_to_wl(wiphy);
--	struct _pmkid_list pmkid;
-+	struct { pmkid_t pmkid[1]; } pmkid;
- 	s32 err = 0;
- 	int i;
- 
-@@ -1963,7 +2065,7 @@
- 		WL_DBG(("Beacon is larger than buffer. Discarding\n"));
- 		return -E2BIG;
- 	}
--	notif_bss_info = kzalloc(sizeof(*notif_bss_info) + sizeof(*mgmt) - sizeof(u8) +
-+	notif_bss_info = kzalloc(sizeof(*notif_bss_info) + sizeof(*mgmt) +
- 	                         WL_BSS_INFO_MAX, GFP_KERNEL);
- 	if (!notif_bss_info) {
- 		WL_ERR(("notif_bss_info alloc failed\n"));

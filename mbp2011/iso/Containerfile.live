@@ -1,0 +1,38 @@
+# Live ISO Rootfs builder for Bluefin Early 2011 MacBook Pro (MacBookPro8,1 / 8,2 / 8,3)
+# Produces the live GNOME + Anaconda filesystem squashed into LiveOS/squashfs.img
+
+ARG OS_IMAGE=ghcr.io/rsc3/bluefin-mbp2011:stable
+FROM ${OS_IMAGE}
+
+COPY mbp2011/iso/polkit-1/*.rules /etc/polkit-1/rules.d/
+COPY mbp2011/iso/livesys-session-extra /usr/share/factory/var/lib/livesys/livesys-session-extra
+COPY mbp2011/iso/configure_mbp2011_iso.sh /tmp/configure_mbp2011_iso.sh
+
+RUN set -euo pipefail && \
+    # 1. Generate live initramfs with dmsquash-live support
+    dnf install -y dracut-live livesys-scripts fuse-overlayfs && \
+    KVER="$(rpm -q kernel-core --queryformat '%{evr}.%{arch}\n' | tail -n 1)" && \
+    mkdir -p /boot "$(realpath -m /root)" /var/lib/containers/storage && \
+    DRACUT_NO_XATTR=1 dracut \
+        --zstd \
+        --reproducible \
+        --no-hostonly \
+        --kver "${KVER}" \
+        --add "dmsquash-live dmsquash-live-autooverlay" \
+        --force /boot/live-initramfs.img && \
+    cp -f "/usr/lib/modules/${KVER}/vmlinuz" /boot/live-vmlinuz && \
+    # 2. Configure livesys GNOME session
+    sed -i 's/^livesys_session=.*/livesys_session=gnome/' /etc/sysconfig/livesys && \
+    systemctl enable livesys.service livesys-late.service && \
+    printf 'C /var/lib/livesys/livesys-session-extra 0755 root root - /usr/share/factory/var/lib/livesys/livesys-session-extra\n' \
+        > /usr/lib/tmpfiles.d/livesys-session-extra.conf && \
+    chmod 0644 /etc/polkit-1/rules.d/*.rules && \
+    # 3. Configure Live GNOME desktop, Anaconda WebUI, Bluefin profile, and MBP 2011 hooks
+    chmod +x /tmp/configure_mbp2011_iso.sh && \
+    /tmp/configure_mbp2011_iso.sh && \
+    rm -f /tmp/configure_mbp2011_iso.sh && \
+    # 4. Make /var/tmp -> /tmp for bootc/live runtime and clean ostree/dnf caches
+    rm -rf /var/tmp /sysroot /ostree && \
+    ln -sr /tmp /var/tmp && \
+    dnf clean all && \
+    rm -rf /var/cache/dnf /var/cache/libdnf5

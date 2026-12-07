@@ -1,0 +1,13 @@
+# Lightweight rootless ISO packager built on the already-cached Bluefin base image
+# Adds only xorriso, dosfstools, and grub2-efi-x64-modules (~15 MB)
+
+ARG BASE_IMAGE=ghcr.io/ublue-os/bluefin:stable
+FROM ${BASE_IMAGE}
+
+RUN set -euo pipefail && \
+    dnf install -y \
+        xorriso \
+        dosfstools \
+        grub2-efi-x64-modules && \
+    dnf clean all && \
+    rm -rf /var/cache/dnf /var/cache/libdnf5

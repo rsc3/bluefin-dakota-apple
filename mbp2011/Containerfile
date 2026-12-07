@@ -1,0 +1,139 @@
+# Bluefin (Fedora Atomic, baseline x86-64) custom bootc image for
+# Early 2011 MacBook Pro (MacBookPro8,1 / 8,2 / 8,3 - Sandy Bridge x86-64-v2)
+#
+# Build context must be the repository root so patches/44-broadcom-wl-fix-linux-6.18-7.2.patch is accessible:
+#   podman build -t localhost/bluefin-mbp2011:stable -f mbp2011/Containerfile .
+
+ARG BASE_IMAGE=ghcr.io/ublue-os/bluefin:stable
+
+FROM ${BASE_IMAGE} AS builder
+
+ARG BROADCOM_STA_ORIG_URL=https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/broadcom-sta/6.30.223.271-23ubuntu1.2/broadcom-sta_6.30.223.271.orig.tar.xz
+ARG BROADCOM_STA_DEBIAN_URL=https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/broadcom-sta/6.30.223.271-23ubuntu1.2/broadcom-sta_6.30.223.271-23ubuntu1.2.debian.tar.xz
+ARG B43_FW_URL=https://github.com/minios-linux/b43-firmware/releases/download/b43-firmware/broadcom-wl-6.30.163.46.tar.bz2
+ARG B43_FW_SHA256=a07c3b6b277833c7dbe61daa511f908cd66c5e2763eb7a0859abc36cd9335c2d
+ARG MBPFAN_REPO=https://github.com/linux-on-mac/mbpfan.git
+
+RUN set -euo pipefail && \
+    KVER="$(rpm -q kernel-core --queryformat '%{evr}.%{arch}\n' | tail -n 1)" && \
+    KVER_NOARCH="${KVER%.*}" && \
+    dnf install -y \
+        "kernel-devel-${KVER_NOARCH}" \
+        gcc \
+        make \
+        patch \
+        bzip2 \
+        xz \
+        git \
+        bc \
+        perl \
+        elfutils-libelf-devel \
+        grub2-efi-x64-modules && \
+    test -d "/usr/lib/modules/${KVER}/build" && \
+    echo "${KVER}" > /tmp/kver
+
+COPY patches/44-broadcom-wl-fix-linux-6.18-7.2.patch /tmp/44-broadcom-wl-fix-linux-6.18-7.2.patch
+
+RUN set -euo pipefail && \
+    KVER="$(cat /tmp/kver)" && \
+    echo "=== Building Broadcom STA (wl.ko) for kernel ${KVER} ===" && \
+    mkdir -p /tmp/build /out/modules /out/firmware /out/mbpfan /out/grub && \
+    cd /tmp/build && \
+    curl -fsSLO "${BROADCOM_STA_ORIG_URL}" && \
+    curl -fsSLO "${BROADCOM_STA_DEBIAN_URL}" && \
+    tar -xJf broadcom-sta_6.30.223.271.orig.tar.xz && \
+    tar -xJf broadcom-sta_6.30.223.271-23ubuntu1.2.debian.tar.xz && \
+    cd /tmp/build/broadcom-sta-6.30.223.271 && \
+    while IFS= read -r p; do \
+        [[ -z "$p" || "$p" == \#* ]] && continue; \
+        echo "Applying Debian patch: $p"; \
+        patch -p1 < "../debian/patches/$p"; \
+    done < ../debian/patches/series && \
+    patch -p1 -d amd64 < /tmp/44-broadcom-wl-fix-linux-6.18-7.2.patch && \
+    cp -f amd64/lib/wlc_hybrid.o_shipped amd64/lib/wlc_hybrid.o_amd64 && \
+    make -j"$(nproc)" -C "/usr/lib/modules/${KVER}/build" M=/tmp/build/broadcom-sta-6.30.223.271/amd64 cmd_objtool= cmd_gen_objtooldep= modules && \
+    MOD_VERMAGIC="$(modinfo -F vermagic /tmp/build/broadcom-sta-6.30.223.271/amd64/wl.ko | awk '{print $1}')" && \
+    echo "Built wl.ko vermagic: ${MOD_VERMAGIC}" && \
+    test "${MOD_VERMAGIC}" = "${KVER}" && \
+    cp -f /tmp/build/broadcom-sta-6.30.223.271/amd64/wl.ko /out/modules/wl.ko && \
+    echo "${KVER}" > /out/kver
+
+RUN set -euo pipefail && \
+    echo "=== Extracting Broadcom b43 firmware for BCM4331 (14e4:4331) ===" && \
+    mkdir -p /tmp/build/b43-extract /out/firmware && \
+    cd /tmp/build && \
+    curl -fsSLo broadcom-wl-6.30.163.46.tar.bz2 "${B43_FW_URL}" && \
+    echo "${B43_FW_SHA256}  broadcom-wl-6.30.163.46.tar.bz2" | sha256sum -c - && \
+    tar -xjf broadcom-wl-6.30.163.46.tar.bz2 -C /tmp/build/b43-extract && \
+    WL_APSTA="$(find /tmp/build/b43-extract -type f -name '*wl_apsta.o' | head -n 1)" && \
+    echo "Extracting b43 firmware from: ${WL_APSTA}" && \
+    test -n "${WL_APSTA}" && \
+    b43-fwcutter -w /out/firmware "${WL_APSTA}" && \
+    test -d /out/firmware/b43
+
+RUN set -euo pipefail && \
+    echo "=== Building mbpfan thermal daemon ===" && \
+    mkdir -p /out/mbpfan /out/grub && \
+    git clone --depth=1 "${MBPFAN_REPO}" /tmp/build/mbpfan && \
+    make -C /tmp/build/mbpfan -j"$(nproc)" && \
+    make -C /tmp/build/mbpfan install DESTDIR=/tmp/mbpfan-dest && \
+    cp -f /tmp/mbpfan-dest/usr/sbin/mbpfan /out/mbpfan/mbpfan && \
+    cp -f /tmp/build/mbpfan/mbpfan.service /out/mbpfan/mbpfan.service && \
+    echo "=== Building iorw-enabled GRUB x86_64-efi image for MacBookPro8,2/8,3 gmux switching ===" && \
+    printf '%s\n' \
+        'if [ -f ${cmdpath}/bootuuid.cfg ]; then' \
+        '    source ${cmdpath}/bootuuid.cfg' \
+        'fi' \
+        'if [ -n "${BOOT_UUID}" ]; then' \
+        '    search --fs-uuid "${BOOT_UUID}" --set prefix --no-floppy' \
+        'else' \
+        '    search --label boot --set prefix --no-floppy' \
+        'fi' \
+        'if [ -d ($prefix)/grub2 ]; then' \
+        '    set prefix=($prefix)/grub2' \
+        '    configfile $prefix/grub.cfg' \
+        'else' \
+        '    set prefix=($prefix)/boot/grub2' \
+        '    configfile $prefix/grub.cfg' \
+        'fi' > /tmp/build/installed-grub-early.cfg && \
+    grub2-mkimage \
+        -O x86_64-efi \
+        -d /usr/lib/grub/x86_64-efi \
+        -c /tmp/build/installed-grub-early.cfg \
+        -o /out/grub/grubx64-iorw.efi \
+        -p /EFI/fedora \
+        all_video blscfg boot btrfs cat chain configfile echo efi_gop efi_uga \
+        ext2 fat font gfxmenu gfxterm gzio halt iorw linux loadenv ls normal \
+        part_gpt part_msdos reboot search search_fs_file search_fs_uuid \
+        search_label sleep test true video_bochs video_cirrus xfs && \
+    grep -aF "outb" /out/grub/grubx64-iorw.efi >/dev/null
+
+FROM ${BASE_IMAGE}
+
+ARG IMAGE_REGISTRY=ghcr.io/rsc3
+ARG IMAGE_NAME=bluefin-mbp2011
+ARG IMAGE_TAG=stable
+
+COPY --from=builder /out/kver /tmp/kver
+COPY --from=builder /out/modules/wl.ko /tmp/wl.ko
+COPY --from=builder /out/firmware/b43 /usr/lib/firmware/b43
+COPY --from=builder /out/mbpfan/mbpfan /usr/sbin/mbpfan
+COPY --from=builder /out/mbpfan/mbpfan.service /usr/lib/systemd/system/mbpfan.service
+COPY --from=builder /out/grub/grubx64-iorw.efi /usr/share/mbp2011/grubx64-iorw.efi
+COPY mbp2011/system_files/ /
+
+RUN set -euo pipefail && \
+    KVER="$(cat /tmp/kver)" && \
+    install -D -m 0644 /tmp/wl.ko "/usr/lib/modules/${KVER}/extra/broadcom/wl.ko" && \
+    rm -f /tmp/wl.ko /tmp/kver && \
+    depmod -a "${KVER}" && \
+    chmod 0755 /usr/sbin/mbpfan /usr/libexec/mbp2011-broadcom-load.sh && \
+    sed -i 's|^ExecStart=/usr/sbin/mbpfan.*|ExecStart=/usr/sbin/mbpfan -f|' /usr/lib/systemd/system/mbpfan.service && \
+    systemctl enable mbpfan.service mbp2011-broadcom-wl.service && \
+    FEDORA_VERSION="$(rpm -E %fedora)" && \
+    printf '{\n  "image-name": "%s",\n  "image-flavor": "main",\n  "image-vendor": "%s",\n  "image-ref": "ostree-unverified-image:docker://%s/%s",\n  "image-tag": "%s",\n  "base-image-name": "bluefin",\n  "fedora-version": "%s"\n}\n' \
+        "${IMAGE_NAME}" "${IMAGE_REGISTRY##*/}" "${IMAGE_REGISTRY}" "${IMAGE_NAME}" "${IMAGE_TAG}" "${FEDORA_VERSION}" \
+        > /usr/share/ublue-os/image-info.json && \
+    echo "=== Verifying installed MacBook Pro 2011 drivers ===" && \
+    modinfo -k "${KVER}" wl && \
+    echo "Extracted b43 firmware files: $(ls -1 /usr/lib/firmware/b43 | wc -l)"

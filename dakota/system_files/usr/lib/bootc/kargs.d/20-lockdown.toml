@@ -1,0 +1,3 @@
+# Override Dakota's default ["lockdown=integrity"] so out-of-tree Apple hardware
+# modules (wl, facetimehd, apple_sdxc) built into this image can load at boot.
+kargs = []

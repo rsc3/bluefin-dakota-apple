@@ -1,0 +1,3 @@
+# Keep Apple Internal USB 3.0 SD Card Reader (05ac:8406) awake and poll for SD media changes
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", ATTR{idProduct}=="8406", ATTR{power/control}="on"
+ACTION=="add|change", SUBSYSTEM=="block", ENV{ID_VENDOR_ID}=="05ac", ENV{ID_MODEL_ID}=="8406", ATTR{events_poll_msecs}="2000"
