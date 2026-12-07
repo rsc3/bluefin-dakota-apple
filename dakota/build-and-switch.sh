@@ -30,11 +30,14 @@ if [[ -n "${SUDO_USER:-}" ]]; then
 fi
 export OCI_DIR="${OCI_DIR:-${USER_HOME:-/var/tmp}/.cache/dakota-apple-oci}"
 
-echo "[1/4] Cleaning up legacy systemd-sysext update hooks and stale composefs streams..."
-systemctl disable --now apple-broadcom-stage-update.path 2>/dev/null || true
+echo "[1/4] Cleaning up legacy systemd-sysext update hooks and validating composefs streams..."
+systemctl disable --now apple-broadcom-stage-update.path apple-broadcom-load.service 2>/dev/null || true
 rm -f /etc/systemd/system/apple-broadcom-stage-update.path \
       /etc/systemd/system/apple-broadcom-stage-update.service \
+      /etc/systemd/system/apple-broadcom-load.service \
+      /etc/systemd/system/multi-user.target.wants/apple-broadcom-load.service \
       /etc/systemd/system/uupd.service.d/apple-broadcom.conf \
+      /etc/modprobe.d/broadcom-wl-blacklist.conf \
       /etc/bootc/kargs.d/20-lockdown.toml
 systemctl daemon-reload 2>/dev/null || true
 
@@ -49,8 +52,7 @@ if [[ -d /var/lib/extensions/apple-broadcom/usr/lib/modules ]]; then
     done
 fi
 
-# Clean up legacy-format oci-layer-* splitstreams and partial manifest/config symlinks
-# in /sysroot/composefs/streams (remounted rw inside a private mount namespace).
+# Validate composefs streams and restore any unlinked local OCI manifest ref if needed
 if [[ -d /sysroot/composefs/streams ]]; then
     unshare -m bash -euo pipefail -c '
         mount --make-rprivate /
@@ -66,34 +68,15 @@ if [[ -d /sysroot/composefs/streams ]]; then
             fi
         done
         if [[ "${removed_layers}" -gt 0 ]]; then
-            echo "  Removed ${removed_layers} legacy-format composefs layer stream symlink(s) (will re-index cleanly)"
+            echo "  Removed ${removed_layers} legacy-format composefs layer stream symlink(s)"
         fi
 
-        # Also remove any partial target manifest/config streams that pointed to legacy layer verities
-        for bad in \
-            "/sysroot/composefs/streams/oci-manifest-sha256:be2013191569b08046a5f942c6e8ef6ff5d53074a7799ecfe1c30d87a16be309" \
-            "/sysroot/composefs/streams/oci-manifest-sha256:937bab110cae54952caaaf1b86fd410d22a03134239860636e2510a3a335686b" \
-            "/sysroot/composefs/streams/oci-config-sha256:5e50ced98ac53b30caa5fe5bf62dc8d35d5c20258b4d4a5226332d4b89a6b597"; do
-            if [[ -L "${bad}" || -e "${bad}" ]]; then
-                echo "  Removing stale stream symlink: $(basename "${bad}")"
-                rm -f "${bad}"
-            fi
-        done
-
+        # If the booted local OCI manifest symlink was unlinked while OCI_DIR is present, restore it
         if [[ -f "${OCI_DIR}/index.json" ]]; then
-            read -r tgt_mf tgt_cfg < <(python3 -c "
-import json, sys
-d = sys.argv[1]
-idx = json.load(open(f\"{d}/index.json\"))
-md = idx[\"manifests\"][0][\"digest\"]
-mh = md.split(\":\", 1)[1]
-mf = json.load(open(f\"{d}/blobs/sha256/{mh}\"))
-cd = mf[\"config\"][\"digest\"]
-print(md, cd)
-" "${OCI_DIR}" 2>/dev/null || echo "")
-            if [[ -n "${tgt_mf:-}" ]] && ! bootc internals cfs -- --system oci compute-id "@${tgt_mf}" >/dev/null 2>&1; then
-                rm -f "/sysroot/composefs/streams/oci-manifest-${tgt_mf}" \
-                      "/sysroot/composefs/streams/oci-config-${tgt_cfg}"
+            tgt_mf="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"manifests\"][0][\"digest\"])" "${OCI_DIR}/index.json" 2>/dev/null || echo "")"
+            if [[ -n "${tgt_mf}" && ! -L "/sysroot/composefs/streams/oci-manifest-${tgt_mf}" ]]; then
+                echo "  Restoring booted local OCI manifest stream (${tgt_mf})..."
+                bootc internals cfs -- --system oci pull --bootable "oci:${OCI_DIR}:stable" "localhost/bootc-${tgt_mf}" >/dev/null
             fi
         fi
 
@@ -143,7 +126,20 @@ done
 nmcli connection reload 2>/dev/null || true
 
 if [[ "${MODE}" == "remote" ]]; then
-    echo "[3/4] Switching bootc to remote registry image ${IMAGE_REF}..."
+    echo "[3/4] Checking remote registry image ${IMAGE_REF}..."
+    if ! skopeo inspect "docker://${IMAGE_REF}" >/dev/null 2>&1; then
+        echo ""
+        echo "NOTE: ${IMAGE_REF} is not publicly pullable from GHCR yet (HTTP 403/404)."
+        echo "  1. Wait for the GitHub Actions build at https://github.com/rsc3/bluefin-dakota-apple/actions to finish (~8-10 min after git push)."
+        echo "  2. On first publish, GHCR may default new packages to Private — if so, set visibility to Public at:"
+        echo "     https://github.com/users/rsc3/packages/container/bluefin-dakota-apple/settings"
+        echo "  3. Then re-run: sudo $0 --remote"
+        echo ""
+        echo "[4/4] Current bootc deployment status:"
+        bootc status
+        exit 0
+    fi
+    echo "  Switching bootc to remote registry image ${IMAGE_REF}..."
     bootc switch "${IMAGE_REF}"
 else
     echo "[3/4] Preparing pure OCI layout for composefs bootc switch..."
